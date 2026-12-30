@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: bharat-state-media-api
+    runtime: node
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: npm install --include=dev && npm run build:media-server
+    startCommand: npm run start:media-server
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FIREBASE_PROJECT_ID
+        value: bharatstate-28972
+      - key: FIRESTORE_DATABASE_ID
+        value: (default)
+      - key: CLOUDINARY_UPLOAD_FOLDER
+        value: bharatstate/media
+      - key: ALLOWED_ORIGINS
+        value: https://bharatstate.com,https://www.bharatstate.com,https://bharatstate-28972.web.app,https://bharatstate-28972.firebaseapp.com
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false

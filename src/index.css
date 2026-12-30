@@ -1,0 +1,167 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bs-red: #B5121B;
+  --color-bs-red-dark: #8F0D14;
+  --color-bs-maroon: #650D18;
+  --color-bs-maroon-deep: #470810;
+  --color-bs-gold: #F5B51B;
+  --color-bs-gold-dark: #C88C00;
+  --color-bs-gold-soft: #FFF7E0;
+  --color-bs-paper: #F7F6F3;
+  --color-bs-surface: #FFFFFF;
+  --color-bs-ink: #191919;
+  --color-bs-ink-secondary: #44403C;
+  --color-bs-ink-muted: #6B6661;
+  --color-bs-border: #E5E1DA;
+
+  --font-editorial: "Tiro Devanagari Hindi", Georgia, serif;
+  --font-sans: "Noto Sans Devanagari", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    background-color: var(--color-bs-paper);
+    color: var(--color-bs-ink);
+    overflow-x: clip;
+  }
+
+  body {
+    background-color: var(--color-bs-paper);
+    color: var(--color-bs-ink);
+    overflow-x: clip;
+  }
+
+  h1, h2, h3, .font-editorial {
+    font-family: var(--font-editorial);
+    text-wrap: balance;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Smooth Broadcast Breaking News Ticker */
+@keyframes bs-ticker-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.bs-ticker-track {
+  display: flex;
+  width: max-content;
+  animation: bs-ticker-scroll 46s linear infinite;
+}
+
+.bs-ticker-track:hover {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bs-ticker-track {
+    animation: none;
+  }
+}
+
+/* Editorial Section Rule */
+.bs-section-rule {
+  position: relative;
+  border-bottom: 2px solid #E5E1DA;
+}
+
+.bs-section-rule::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -2px;
+  width: 72px;
+  height: 3px;
+  background-color: #B5121B;
+}
+
+/* Clean Editorial Article Prose (Hindi & English) */
+.bs-article-prose {
+  font-size: 1.09375rem;
+  line-height: 1.9;
+  color: #191919;
+}
+
+.bs-article-prose p {
+  margin-bottom: 1.35rem;
+}
+
+.bs-article-prose h2 {
+  font-family: var(--font-editorial);
+  font-size: 1.55rem;
+  font-weight: 700;
+  color: #191919;
+  margin-top: 2.25rem;
+  margin-bottom: 0.85rem;
+  line-height: 1.35;
+}
+
+.bs-article-prose h3 {
+  font-family: var(--font-editorial);
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: #191919;
+  margin-top: 1.75rem;
+  margin-bottom: 0.7rem;
+}
+
+.bs-article-prose ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin-bottom: 1.35rem;
+}
+
+.bs-article-prose ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin-bottom: 1.35rem;
+}
+
+.bs-article-prose li {
+  margin-bottom: 0.45rem;
+}
+
+.bs-article-prose blockquote {
+  margin: 1.75rem 0;
+  padding: 1.15rem 1.5rem;
+  border-top: 1px solid #D6D3D1;
+  border-bottom: 1px solid #D6D3D1;
+  font-family: var(--font-editorial);
+  font-size: 1.25rem;
+  color: #650D18;
+  background-color: #FFFFFF;
+}
+
+.bs-article-prose a {
+  color: #B5121B;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.bs-article-prose img {
+  border-radius: 0.25rem;
+  margin: 1.5rem 0;
+  width: 100%;
+  height: auto;
+}
+
+/* Hide horizontal scrollbar on category strip while preserving touch scroll */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

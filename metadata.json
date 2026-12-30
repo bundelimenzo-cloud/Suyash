@@ -1,0 +1,6 @@
+{
+  "name": "BHARAT STATE",
+  "description": "भारत स्टेट — उत्तर प्रदेश, बुंदेलखंड, देश और दुनिया की विश्वसनीय खबरें, विशेष रिपोर्ट्स और डिजिटल न्यूज़रूम।",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

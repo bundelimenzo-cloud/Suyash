@@ -1,0 +1,465 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated newsroom user profile and dynamic RBAC role assignment. Private email addresses are isolated in /users/{userId}/private/info.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200, "description": "Legacy optional field only; new profiles store email exclusively in /users/{userId}/private/info." },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "editor", "reporter", "content_manager", "reader"] },
+        "isActive": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "inactive", "revoked"] },
+        "invitedBy": { "type": "string", "maxLength": 128 },
+        "invitedAt": { "type": "string", "format": "date-time" },
+        "invitationId": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "lastAuditLogId": { "type": "string", "maxLength": 128 },
+        "roleChangedAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "isActive", "createdAt", "updatedAt"]
+    },
+    "RbacGuard": {
+      "title": "RbacGuard",
+      "description": "Durable singleton lock/counter document (/systemGuards/rbac) serialized by Firestore transactions to prevent concurrent removal, demotion, or deactivation of the last active Super Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["rbac"] },
+        "activeSuperAdminCount": { "type": "number" },
+        "activeSuperAdminUids": { "type": "array", "description": "Unique list (1..50) of active super_admin UIDs." },
+        "foundingEmail": { "type": "string", "enum": ["bundelimenzo@gmail.com"] },
+        "lastOperation": { "type": "string", "enum": ["bootstrap", "promote", "claim", "demote"] },
+        "lastChangedUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lastAuditLogId": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "activeSuperAdminCount", "activeSuperAdminUids", "foundingEmail", "lastOperation", "lastChangedUid", "updatedBy", "updatedAt"]
+    },
+    "StaffInvitation": {
+      "title": "StaffInvitation",
+      "description": "Super Admin-issued Gmail invitation enabling verified Google Sign-In claiming of an assigned CMS role.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "minLength": 11, "maxLength": 200, "pattern": "^[a-z0-9._%+\\-]+@(gmail|googlemail)\\.com$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "editor", "reporter", "content_manager", "reader"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"] },
+        "note": { "type": "string", "maxLength": 300 },
+        "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invitedByName": { "type": "string", "maxLength": 120 },
+        "acceptedByUid": { "type": "string", "maxLength": 128 },
+        "acceptedAt": { "type": "string", "format": "date-time" },
+        "acceptedLogId": { "type": "string", "maxLength": 128 },
+        "lastAuditLogId": { "type": "string", "maxLength": 128 },
+        "revokedBy": { "type": "string", "maxLength": 128 },
+        "revokedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "role", "status", "invitedBy", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII record for a user account, readable only by owner or Super Admin.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "address": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "updatedAt"]
+    },
+    "RbacAuditLog": {
+      "title": "RbacAuditLog",
+      "description": "Immutable Super Admin-only RBAC and invitation security audit log with rules-verified fields and deterministic summary.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorRole": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "action": { "type": "string", "enum": ["ACCEPT_INVITATION", "INVITE_USER", "UPDATE_INVITATION", "REVOKE_INVITATION", "RESET_INVITATION", "DELETE_INVITATION", "UPDATE_USER_ROLE", "ACTIVATE_USER", "DEACTIVATE_USER", "REVOKE_USER_ACCESS", "REMOVE_USER", "INIT_RBAC_GUARD"] },
+        "targetCollection": { "type": "string", "enum": ["users", "staffInvitations", "systemGuards"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "targetEmail": { "type": "string", "maxLength": 200 },
+        "previousRole": { "type": "string", "maxLength": 40 },
+        "newRole": { "type": "string", "maxLength": 40 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "actorName", "actorRole", "action", "targetCollection", "targetId", "targetEmail", "previousRole", "newRole", "summary", "createdAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Dynamic news section category manageable by CMS admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nameHi": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "description": { "type": "string", "maxLength": 400 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "order": { "type": "number" },
+        "showInNav": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "nameHi", "nameEn", "slug", "order", "showInNav", "isActive", "createdAt", "updatedAt"]
+    },
+    "Subcategory": {
+      "title": "Subcategory",
+      "description": "Child category belonging to a parent news category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nameHi": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "order": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "categoryId", "nameHi", "nameEn", "slug", "order", "isActive", "createdAt", "updatedAt"]
+    },
+    "Reporter": {
+      "title": "Reporter",
+      "description": "Public profile of a Bharat State journalist or correspondent.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "nameEn": { "type": "string", "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "designation": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "district": { "type": "string", "maxLength": 100 },
+        "bio": { "type": "string", "maxLength": 1500 },
+        "twitterUrl": { "type": "string", "maxLength": 300 },
+        "facebookUrl": { "type": "string", "maxLength": 300 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "slug", "designation", "isActive", "createdAt", "updatedAt"]
+    },
+    "ReporterPrivateContact": {
+      "title": "ReporterPrivateContact",
+      "description": "Restricted contact information for a reporter, isolated from public reads.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "address": { "type": "string", "maxLength": 300 },
+        "pressId": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["updatedAt"]
+    },
+    "Article": {
+      "title": "Article",
+      "description": "Digital newsroom article with editorial metadata, SEO fields, and publishing workflow status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 3, "maxLength": 320 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 180, "pattern": "^[a-z0-9\\-]+$" },
+        "excerpt": { "type": "string", "minLength": 5, "maxLength": 600 },
+        "content": { "type": "string", "minLength": 10, "maxLength": 120000 },
+        "categoryIds": { "type": "array", "description": "Up to 5 category IDs." },
+        "primaryCategoryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subcategoryId": { "type": "string", "maxLength": 128 },
+        "district": { "type": "string", "maxLength": 100 },
+        "featuredImage": { "type": "string", "maxLength": 600 },
+        "featuredImageCaption": { "type": "string", "maxLength": 300 },
+        "featuredImageAlt": { "type": "string", "maxLength": 240 },
+        "gallery": { "type": "array", "description": "Up to 10 additional image URLs." },
+        "videoUrl": { "type": "string", "maxLength": 500 },
+        "reporterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterName": { "type": "string", "maxLength": 120 },
+        "reporterPhoto": { "type": "string", "maxLength": 500 },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tags": { "type": "array", "description": "Up to 15 string tags." },
+        "seoTitle": { "type": "string", "maxLength": 160 },
+        "seoDescription": { "type": "string", "maxLength": 320 },
+        "focusKeywords": { "type": "string", "maxLength": 240 },
+        "canonicalUrl": { "type": "string", "maxLength": 500 },
+        "originalBloggerId": { "type": "string", "maxLength": 128 },
+        "originalPermalink": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["draft", "published", "scheduled", "archived"] },
+        "isFeatured": { "type": "boolean" },
+        "featuredOrder": { "type": "number" },
+        "isBreaking": { "type": "boolean" },
+        "isTrending": { "type": "boolean" },
+        "isExclusive": { "type": "boolean" },
+        "views": { "type": "number" },
+        "readingTimeMinutes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "publishedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "title",
+        "slug",
+        "excerpt",
+        "content",
+        "categoryIds",
+        "primaryCategoryId",
+        "reporterId",
+        "authorId",
+        "status",
+        "isFeatured",
+        "isBreaking",
+        "isTrending",
+        "views",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Reusable editorial image or video asset registered in the Media Library.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "url": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "type": { "type": "string", "enum": ["image", "video"] },
+        "caption": { "type": "string", "maxLength": 300 },
+        "altText": { "type": "string", "maxLength": 240 },
+        "category": { "type": "string", "maxLength": 80 },
+        "uploadedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "url", "type", "uploadedBy", "createdAt", "updatedAt"]
+    },
+    "BreakingNewsItem": {
+      "title": "BreakingNewsItem",
+      "description": "Admin-controlled headline for the homepage breaking news ticker.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "headline": { "type": "string", "minLength": 3, "maxLength": 240 },
+        "articleId": { "type": "string", "maxLength": 128 },
+        "articleSlug": { "type": "string", "maxLength": 180 },
+        "order": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "headline", "order", "isActive", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Advertisement": {
+      "title": "Advertisement",
+      "description": "Managed digital ad placement with scheduling and click tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "advertiserName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "position": { "type": "string", "enum": ["homepage_top", "homepage_middle", "sidebar", "article_top", "article_middle", "article_bottom", "footer"] },
+        "imageUrl": { "type": "string", "maxLength": 600 },
+        "destinationUrl": { "type": "string", "maxLength": 600 },
+        "adSenseSlot": { "type": "string", "maxLength": 200 },
+        "startDate": { "type": "string", "maxLength": 40 },
+        "endDate": { "type": "string", "maxLength": 40 },
+        "isActive": { "type": "boolean" },
+        "clicks": { "type": "number" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "advertiserName", "title", "position", "isActive", "clicks", "createdBy", "createdAt", "updatedAt"]
+    },
+    "HomepageSection": {
+      "title": "HomepageSection",
+      "description": "CMS-controlled homepage editorial section order and configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "key": { "type": "string", "minLength": 1, "maxLength": 60, "pattern": "^[a-z0-9_\\-]+$" },
+        "titleHi": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "titleEn": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "layoutType": { "type": "string", "enum": ["hero", "latest", "trending", "regional", "national", "grid", "video", "gallery", "special"] },
+        "order": { "type": "number" },
+        "itemLimit": { "type": "number" },
+        "isVisible": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "key", "titleHi", "titleEn", "layoutType", "order", "itemLimit", "isVisible", "updatedAt"]
+    },
+    "StaticPage": {
+      "title": "StaticPage",
+      "description": "Editable institutional, policy, and legal page content.",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "minLength": 1, "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "titleHi": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "titleEn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 60000 },
+        "seoTitle": { "type": "string", "maxLength": 160 },
+        "seoDescription": { "type": "string", "maxLength": 320 },
+        "isPublished": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slug", "titleHi", "titleEn", "content", "isPublished", "updatedAt"]
+    },
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Global Bharat State site, SEO, social, and e-paper settings.",
+      "type": "object",
+      "properties": {
+        "siteName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "taglineHi": { "type": "string", "maxLength": 200 },
+        "taglineEn": { "type": "string", "maxLength": 200 },
+        "websiteUrl": { "type": "string", "maxLength": 240 },
+        "facebookUrl": { "type": "string", "maxLength": 240 },
+        "twitterUrl": { "type": "string", "maxLength": 240 },
+        "youtubeUrl": { "type": "string", "maxLength": 240 },
+        "instagramUrl": { "type": "string", "maxLength": 240 },
+        "whatsappChannelUrl": { "type": "string", "maxLength": 240 },
+        "epaperUrl": { "type": "string", "maxLength": 300 },
+        "epaperNotice": { "type": "string", "maxLength": 400 },
+        "contactEmail": { "type": "string", "maxLength": 200 },
+        "editorialDeskInfo": { "type": "string", "maxLength": 400 },
+        "grievanceOfficerInfo": { "type": "string", "maxLength": 400 },
+        "ownershipDetails": { "type": "string", "maxLength": 600 },
+        "defaultSeoTitle": { "type": "string", "maxLength": 160 },
+        "defaultSeoDescription": { "type": "string", "maxLength": 320 },
+        "adSensePublisherId": { "type": "string", "maxLength": 100 },
+        "maintenanceMode": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["siteName", "websiteUrl", "maintenanceMode", "updatedAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable editorial/CMS activity log entry (no private Gmail addresses).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorRole": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "targetCollection": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "previousRole": { "type": "string", "maxLength": 40 },
+        "newRole": { "type": "string", "maxLength": 40 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "actorName", "actorRole", "action", "targetCollection", "targetId", "summary", "createdAt"]
+    },
+    "UrlRedirect": {
+      "title": "UrlRedirect",
+      "description": "Legacy Blogger permalink to Bharat State SEO slug redirect mapping.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "originalPath": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "targetSlug": { "type": "string", "minLength": 1, "maxLength": 180, "pattern": "^[a-z0-9\\-]+$" },
+        "articleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "originalBloggerId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "originalPath", "targetSlug", "articleId", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User profiles and dynamic RBAC roles (readable by owner or Super Admin only)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated user PII subcollection (readable by owner or Super Admin only)."
+    },
+    "/systemGuards/{guardId}": {
+      "schema": { "$ref": "#/entities/RbacGuard" },
+      "description": "Singleton concurrency lock/counter (/systemGuards/rbac) enforcing at least one active Super Admin."
+    },
+    "/staffInvitations/{inviteId}": {
+      "schema": { "$ref": "#/entities/StaffInvitation" },
+      "description": "Pending, accepted, and revoked Gmail staff invitations keyed by SHA-256 hash of normalized lowercase email."
+    },
+    "/rbacAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/RbacAuditLog" },
+      "description": "Immutable Super Admin-only RBAC and invitation audit logs with rules-verified fields."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Dynamic news categories."
+    },
+    "/subcategories/{subcategoryId}": {
+      "schema": { "$ref": "#/entities/Subcategory" },
+      "description": "Subcategories mapped to parent categories."
+    },
+    "/reporters/{reporterId}": {
+      "schema": { "$ref": "#/entities/Reporter" },
+      "description": "Public reporter profiles."
+    },
+    "/reporters/{reporterId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/ReporterPrivateContact" },
+      "description": "Restricted reporter contact details (verified linked reporter or Admin)."
+    },
+    "/articles/{articleId}": {
+      "schema": { "$ref": "#/entities/Article" },
+      "description": "Published, draft, scheduled, and archived news articles."
+    },
+    "/media/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "CMS media library assets."
+    },
+    "/breakingNews/{itemId}": {
+      "schema": { "$ref": "#/entities/BreakingNewsItem" },
+      "description": "Breaking news ticker headlines."
+    },
+    "/advertisements/{adId}": {
+      "schema": { "$ref": "#/entities/Advertisement" },
+      "description": "Managed advertisement slots."
+    },
+    "/homepageSections/{sectionId}": {
+      "schema": { "$ref": "#/entities/HomepageSection" },
+      "description": "Configurable homepage editorial layout sections."
+    },
+    "/pages/{pageSlug}": {
+      "schema": { "$ref": "#/entities/StaticPage" },
+      "description": "Editable legal and institutional pages."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Site-wide public and SEO settings."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Immutable editorial/CMS activity logs (no private email fields)."
+    },
+    "/urlRedirects/{redirectId}": {
+      "schema": { "$ref": "#/entities/UrlRedirect" },
+      "description": "Original Blogger permalink to new article slug redirects."
+    }
+  }
+}

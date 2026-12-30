@@ -1,0 +1,1406 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // GLOBAL PRIMITIVES & IDENTITY HELPERS
+    // =========================================================================
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string && slug.size() <= 180 && slug.matches('^[a-z0-9\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function foundingAdminEmail() {
+      return 'bundelimenzo@gmail.com';
+    }
+
+    function isBootstrappedSuperAdmin() {
+      // Single recovery bootstrap anchor so the founding Super Admin can never be locked out.
+      // All additional Admins, Editors, Content Managers, Reporters, and Super Admins are
+      // granted access dynamically via /staffInvitations and /users/{uid}.
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == foundingAdminEmail();
+    }
+
+    function emailToInviteId(email) {
+      return 'inv_' + hashing.sha256(email.lower().toUtf8()).toHexString().lower();
+    }
+
+    function isValidGmail(email) {
+      return email is string
+        && email.size() >= 11
+        && email.size() <= 200
+        && email.matches('^[a-z0-9._%+\\-]+@(gmail|googlemail)\\.com$');
+    }
+
+    function isUserStatusActive(data) {
+      return data.isActive == true
+        && (!('status' in data) || data.status == 'active');
+    }
+
+    function isUserDocActiveSuperAdmin(data) {
+      return data.role == 'super_admin' && isUserStatusActive(data);
+    }
+
+    function isFoundingUserDoc(userId) {
+      // Protects the founding recovery account's /users and /private/info documents
+      // from modification, revocation, or deletion by any other Super Admin.
+      return (exists(/databases/$(database)/documents/users/$(userId)/private/info)
+          && get(/databases/$(database)/documents/users/$(userId)/private/info).data.email.lower() == foundingAdminEmail())
+        || (exists(/databases/$(database)/documents/users/$(userId))
+          && 'email' in get(/databases/$(database)/documents/users/$(userId)).data
+          && get(/databases/$(database)/documents/users/$(userId)).data.email.lower() == foundingAdminEmail());
+    }
+
+    function hasActiveRole(roles) {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && isUserStatusActive(get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in roles;
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedSuperAdmin() || hasActiveRole(['super_admin']);
+    }
+
+    function isAdmin() {
+      return isBootstrappedSuperAdmin() || hasActiveRole(['super_admin', 'admin']);
+    }
+
+    function isEditor() {
+      return isBootstrappedSuperAdmin() || hasActiveRole(['super_admin', 'admin', 'editor']);
+    }
+
+    function isContentManager() {
+      return isBootstrappedSuperAdmin() || hasActiveRole(['super_admin', 'admin', 'content_manager']);
+    }
+
+    function isReporter() {
+      return hasActiveRole(['reporter']);
+    }
+
+    function isStaff() {
+      return isBootstrappedSuperAdmin()
+        || hasActiveRole(['super_admin', 'admin', 'editor', 'reporter', 'content_manager']);
+    }
+
+    function currentActorRole() {
+      return isBootstrappedSuperAdmin()
+        ? 'super_admin'
+        : get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalTimestamp(data, field) {
+      return !(field in data) || data[field] == null || data[field] is timestamp;
+    }
+
+    function isValidRole(role) {
+      return role is string
+        && role in ['super_admin', 'admin', 'editor', 'reporter', 'content_manager', 'reader'];
+    }
+
+    function isRbacReservedAction(action) {
+      return action in [
+        'ACCEPT_INVITATION',
+        'INVITE_USER',
+        'UPDATE_INVITATION',
+        'REVOKE_INVITATION',
+        'RESET_INVITATION',
+        'DELETE_INVITATION',
+        'UPDATE_USER_ROLE',
+        'ACTIVATE_USER',
+        'DEACTIVATE_USER',
+        'REVOKE_USER_ACCESS',
+        'REMOVE_USER',
+        'INIT_RBAC_GUARD'
+      ];
+    }
+
+    // Verified target email matching /users/{uid}/private/info (or legacy /users/{uid}.email)
+    function hasValidTargetEmail(userId, claimedEmail) {
+      return claimedEmail is string
+        && (
+          (exists(/databases/$(database)/documents/users/$(userId)/private/info)
+            && claimedEmail == get(/databases/$(database)/documents/users/$(userId)/private/info).data.email.lower())
+          || (!exists(/databases/$(database)/documents/users/$(userId)/private/info)
+            && exists(/databases/$(database)/documents/users/$(userId))
+            && 'email' in get(/databases/$(database)/documents/users/$(userId)).data
+            && claimedEmail == get(/databases/$(database)/documents/users/$(userId)).data.email.lower())
+          || (!exists(/databases/$(database)/documents/users/$(userId)/private/info)
+            && (!exists(/databases/$(database)/documents/users/$(userId))
+              || !('email' in get(/databases/$(database)/documents/users/$(userId)).data))
+            && claimedEmail == '')
+        );
+    }
+
+    function isRbacGuardActive() {
+      return exists(/databases/$(database)/documents/systemGuards/rbac);
+    }
+
+    function guardHasSuperAdminAfter(userId, op) {
+      return existsAfter(/databases/$(database)/documents/systemGuards/rbac)
+        && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.lastOperation == op
+        && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.lastChangedUid == userId
+        && (userId in getAfter(/databases/$(database)/documents/systemGuards/rbac).data.activeSuperAdminUids)
+        && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.activeSuperAdminCount >= 1
+        && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.activeSuperAdminCount
+          == getAfter(/databases/$(database)/documents/systemGuards/rbac).data.activeSuperAdminUids.size();
+    }
+
+    function guardRemovedSuperAdminAfter(userId) {
+      return exists(/databases/$(database)/documents/systemGuards/rbac)
+        && existsAfter(/databases/$(database)/documents/systemGuards/rbac)
+        && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.lastOperation == 'demote'
+        && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.lastChangedUid == userId
+        && !(userId in getAfter(/databases/$(database)/documents/systemGuards/rbac).data.activeSuperAdminUids)
+        && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.activeSuperAdminCount >= 1
+        && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.activeSuperAdminCount
+          == getAfter(/databases/$(database)/documents/systemGuards/rbac).data.activeSuperAdminUids.size();
+    }
+
+    // =========================================================================
+    // ENTITY VALIDATION BLUEPRINTS (Anti-Update-Gap & Boundary Guards)
+    // =========================================================================
+
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'photoURL', 'role', 'isActive', 'status',
+          'invitedBy', 'invitedAt', 'invitationId', 'updatedBy', 'lastAuditLogId',
+          'roleChangedAt', 'lastLoginAt', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && isOptionalString(data, 'email', 200)
+        && isOptionalString(data, 'photoURL', 500)
+        && isValidRole(data.role)
+        && data.isActive is bool
+        && (!('status' in data) || (data.status is string && data.status in ['active', 'inactive', 'revoked']))
+        && isOptionalString(data, 'invitedBy', 128)
+        && isOptionalTimestamp(data, 'invitedAt')
+        && isOptionalString(data, 'invitationId', 128)
+        && isOptionalString(data, 'updatedBy', 128)
+        && isOptionalString(data, 'lastAuditLogId', 128)
+        && isOptionalTimestamp(data, 'roleChangedAt')
+        && isOptionalTimestamp(data, 'lastLoginAt')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRbacGuard(data, guardId) {
+      return guardId == 'rbac'
+        && data.keys().hasAll([
+          'id', 'activeSuperAdminCount', 'activeSuperAdminUids', 'foundingEmail',
+          'lastOperation', 'lastChangedUid', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'activeSuperAdminCount', 'activeSuperAdminUids', 'foundingEmail',
+          'lastOperation', 'lastChangedUid', 'lastAuditLogId', 'updatedBy', 'updatedAt'
+        ])
+        && data.id == 'rbac'
+        && data.foundingEmail == foundingAdminEmail()
+        && data.activeSuperAdminUids is list
+        && data.activeSuperAdminUids.size() >= 1
+        && data.activeSuperAdminUids.size() <= 50
+        && data.activeSuperAdminUids[0] is string
+        && isValidId(data.activeSuperAdminUids[0])
+        && data.activeSuperAdminUids.toSet().size() == data.activeSuperAdminUids.size()
+        && data.activeSuperAdminCount is int
+        && data.activeSuperAdminCount == data.activeSuperAdminUids.size()
+        && data.lastOperation is string
+        && data.lastOperation in ['bootstrap', 'promote', 'claim', 'demote']
+        && data.lastChangedUid is string && isValidId(data.lastChangedUid)
+        && isOptionalString(data, 'lastAuditLogId', 128)
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaffInvitation(data, inviteId) {
+      return data.keys().hasAll(['id', 'email', 'role', 'status', 'invitedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'email', 'displayName', 'role', 'status', 'note',
+          'invitedBy', 'invitedByName', 'acceptedByUid', 'acceptedAt',
+          'acceptedLogId', 'lastAuditLogId', 'revokedBy', 'revokedAt',
+          'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == inviteId && isValidId(data.id)
+        && isValidGmail(data.email)
+        && data.id == emailToInviteId(data.email)
+        && isOptionalString(data, 'displayName', 120)
+        && isValidRole(data.role)
+        && data.status is string && data.status in ['pending', 'accepted', 'revoked']
+        && isOptionalString(data, 'note', 300)
+        && data.invitedBy is string && isValidId(data.invitedBy)
+        && isOptionalString(data, 'invitedByName', 120)
+        && isOptionalString(data, 'acceptedByUid', 128)
+        && isOptionalTimestamp(data, 'acceptedAt')
+        && isOptionalString(data, 'acceptedLogId', 128)
+        && isOptionalString(data, 'lastAuditLogId', 128)
+        && isOptionalString(data, 'revokedBy', 128)
+        && isOptionalTimestamp(data, 'revokedAt')
+        && isOptionalTimestamp(data, 'expiresAt')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAcceptAuditLogAfter(logId, inviteId, role) {
+      return isValidId(logId)
+        && !exists(/databases/$(database)/documents/rbacAuditLogs/$(logId))
+        && existsAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId))
+        && getAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId)).data.action == 'ACCEPT_INVITATION'
+        && getAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId)).data.targetCollection == 'staffInvitations'
+        && getAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId)).data.targetId == inviteId
+        && getAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId)).data.targetUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId)).data.targetEmail == request.auth.token.email.lower()
+        && getAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId)).data.actorId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId)).data.actorRole == role
+        && getAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId)).data.newRole == role
+        && getAfter(/databases/$(database)/documents/rbacAuditLogs/$(logId)).data.createdAt == request.time;
+    }
+
+    function isClaimableInvitationCore(inviteId) {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && inviteId == emailToInviteId(request.auth.token.email)
+        && request.auth.token.email.lower() != foundingAdminEmail()
+        && exists(/databases/$(database)/documents/staffInvitations/$(inviteId))
+        && get(/databases/$(database)/documents/staffInvitations/$(inviteId)).data.status == 'pending'
+        && get(/databases/$(database)/documents/staffInvitations/$(inviteId)).data.email == request.auth.token.email.lower()
+        && (
+          !('expiresAt' in get(/databases/$(database)/documents/staffInvitations/$(inviteId)).data)
+          || get(/databases/$(database)/documents/staffInvitations/$(inviteId)).data.expiresAt == null
+          || get(/databases/$(database)/documents/staffInvitations/$(inviteId)).data.expiresAt > request.time
+        )
+        && getAfter(/databases/$(database)/documents/staffInvitations/$(inviteId)).data.status == 'accepted'
+        && getAfter(/databases/$(database)/documents/staffInvitations/$(inviteId)).data.acceptedByUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/staffInvitations/$(inviteId)).data.acceptedAt == request.time;
+    }
+
+    function isClaimableInvitation(inviteId) {
+      return isClaimableInvitationCore(inviteId)
+        && 'acceptedLogId' in getAfter(/databases/$(database)/documents/staffInvitations/$(inviteId)).data
+        && isValidAcceptAuditLogAfter(
+          getAfter(/databases/$(database)/documents/staffInvitations/$(inviteId)).data.acceptedLogId,
+          inviteId,
+          get(/databases/$(database)/documents/staffInvitations/$(inviteId)).data.role
+        );
+    }
+
+    function isValidRbacAuditLog(data, logId) {
+      return data.keys().hasAll([
+          'id', 'actorId', 'actorName', 'actorRole', 'action', 'targetCollection',
+          'targetId', 'targetEmail', 'previousRole', 'newRole', 'summary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'actorId', 'actorName', 'actorRole', 'action', 'targetCollection',
+          'targetId', 'targetUid', 'targetEmail', 'previousRole', 'newRole',
+          'summary', 'createdAt'
+        ])
+        && data.id is string && data.id == logId && isValidId(data.id)
+        && data.actorId is string && data.actorId == request.auth.uid && isValidId(data.actorId)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && data.actorRole is string && isValidRole(data.actorRole)
+        && data.action is string && isRbacReservedAction(data.action)
+        && data.targetCollection is string && data.targetCollection in ['users', 'staffInvitations', 'systemGuards']
+        && data.targetId is string && isValidId(data.targetId)
+        && isOptionalString(data, 'targetUid', 128)
+        && data.targetEmail is string && data.targetEmail.size() <= 200
+        && data.previousRole is string && data.previousRole.size() >= 1 && data.previousRole.size() <= 40
+        && data.newRole is string && data.newRole.size() >= 1 && data.newRole.size() <= 40
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSuperAdminRbacLogContent(data, logId) {
+      return data.actorRole == 'super_admin'
+        && (
+          // User role / status / removal actions (targetUid must match targetId and != actor)
+          (data.targetCollection == 'users'
+            && data.targetUid == data.targetId
+            && data.targetUid != request.auth.uid
+            && exists(/databases/$(database)/documents/users/$(data.targetUid))
+            && !isFoundingUserDoc(data.targetUid)
+            && data.previousRole == get(/databases/$(database)/documents/users/$(data.targetUid)).data.role
+            && hasValidTargetEmail(data.targetUid, data.targetEmail)
+            && (
+              (data.action == 'UPDATE_USER_ROLE'
+                && isValidRole(data.newRole)
+                && data.newRole != data.previousRole
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.role == data.newRole
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.lastAuditLogId == logId
+                && data.summary == 'Changed role for ' + data.targetUid + ' from ' + data.previousRole + ' to ' + data.newRole)
+              || (data.action == 'ACTIVATE_USER'
+                && data.newRole == data.previousRole
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.isActive == true
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.status == 'active'
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.lastAuditLogId == logId
+                && data.summary == 'Activated account ' + data.targetUid + ' (' + data.newRole + ')')
+              || (data.action == 'DEACTIVATE_USER'
+                && data.newRole == data.previousRole
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.isActive == false
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.status == 'inactive'
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.lastAuditLogId == logId
+                && data.summary == 'Deactivated account ' + data.targetUid + ' (' + data.previousRole + ')')
+              || (data.action == 'REVOKE_USER_ACCESS'
+                && data.newRole == 'revoked'
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.isActive == false
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.status == 'revoked'
+                && getAfter(/databases/$(database)/documents/users/$(data.targetUid)).data.lastAuditLogId == logId
+                && data.summary == 'Revoked access for ' + data.targetUid + ' (from ' + data.previousRole + ')')
+              || (data.action == 'REMOVE_USER'
+                && data.newRole == 'removed'
+                && !existsAfter(/databases/$(database)/documents/users/$(data.targetUid))
+                && data.summary == 'Removed user profile ' + data.targetUid + ' (from ' + data.previousRole + ')')
+            ))
+          // Invitation management actions
+          || (data.targetCollection == 'staffInvitations'
+            && (
+              (data.action == 'INVITE_USER'
+                && !exists(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && existsAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && data.targetEmail == getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.email
+                && data.previousRole == 'none'
+                && data.newRole == getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.role
+                && getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.lastAuditLogId == logId
+                && data.summary == 'Invited ' + data.targetEmail + ' as ' + data.newRole)
+              || (data.action == 'UPDATE_INVITATION'
+                && exists(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && existsAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && data.targetEmail == get(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.email
+                && data.previousRole == get(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.role
+                && data.newRole == getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.role
+                && getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.status == 'pending'
+                && getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.lastAuditLogId == logId
+                && data.summary == 'Updated invitation for ' + data.targetEmail + ' from ' + data.previousRole + ' to ' + data.newRole)
+              || (data.action == 'REVOKE_INVITATION'
+                && exists(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && existsAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && data.targetEmail == get(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.email
+                && data.previousRole == get(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.role
+                && data.newRole == 'revoked'
+                && getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.status == 'revoked'
+                && getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.lastAuditLogId == logId
+                && data.summary == 'Revoked invitation for ' + data.targetEmail + ' (' + data.previousRole + ')')
+              || (data.action == 'RESET_INVITATION'
+                && exists(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && existsAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && data.targetEmail == get(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.email
+                && data.previousRole == get(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.status
+                && data.newRole == getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.role
+                && getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.status == 'pending'
+                && getAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.lastAuditLogId == logId
+                && data.summary == 'Reset invitation for ' + data.targetEmail + ' to pending (' + data.newRole + ')')
+              || (data.action == 'DELETE_INVITATION'
+                && exists(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && !existsAfter(/databases/$(database)/documents/staffInvitations/$(data.targetId))
+                && data.targetEmail == get(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.email
+                && data.previousRole == get(/databases/$(database)/documents/staffInvitations/$(data.targetId)).data.role
+                && data.newRole == 'deleted'
+                && data.summary == 'Deleted invitation for ' + data.targetEmail + ' (' + data.previousRole + ')')
+            ))
+          // Singleton RBAC guard initialization (founding recovery account only)
+          || (data.targetCollection == 'systemGuards'
+            && data.targetId == 'rbac'
+            && data.action == 'INIT_RBAC_GUARD'
+            && isBootstrappedSuperAdmin()
+            && !exists(/databases/$(database)/documents/systemGuards/rbac)
+            && existsAfter(/databases/$(database)/documents/systemGuards/rbac)
+            && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.lastOperation == 'bootstrap'
+            && getAfter(/databases/$(database)/documents/systemGuards/rbac).data.lastAuditLogId == logId
+            && data.targetEmail == foundingAdminEmail()
+            && data.previousRole == 'none'
+            && data.newRole == 'super_admin'
+            && data.summary == 'Initialized singleton RBAC guard with ' + string(getAfter(/databases/$(database)/documents/systemGuards/rbac).data.activeSuperAdminCount) + ' active super_admin account(s)')
+        );
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['email', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'phone', 'address', 'updatedAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isOptionalString(data, 'phone', 30)
+        && isOptionalString(data, 'address', 300)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data, categoryId) {
+      return data.keys().hasAll(['id', 'nameHi', 'nameEn', 'slug', 'order', 'showInNav', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'nameHi', 'nameEn', 'slug', 'description', 'imageUrl', 'order', 'showInNav', 'isActive', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == categoryId && isValidId(data.id)
+        && data.nameHi is string && data.nameHi.size() >= 1 && data.nameHi.size() <= 80
+        && data.nameEn is string && data.nameEn.size() >= 1 && data.nameEn.size() <= 80
+        && isValidSlug(data.slug) && data.slug.size() <= 100
+        && isOptionalString(data, 'description', 400)
+        && isOptionalString(data, 'imageUrl', 500)
+        && data.order is number && data.order >= 0 && data.order <= 1000
+        && data.showInNav is bool
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubcategory(data, subcategoryId) {
+      return data.keys().hasAll(['id', 'categoryId', 'nameHi', 'nameEn', 'slug', 'order', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'categoryId', 'nameHi', 'nameEn', 'slug', 'order', 'isActive', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == subcategoryId && isValidId(data.id)
+        && data.categoryId is string && isValidId(data.categoryId)
+        && data.nameHi is string && data.nameHi.size() >= 1 && data.nameHi.size() <= 80
+        && data.nameEn is string && data.nameEn.size() >= 1 && data.nameEn.size() <= 80
+        && isValidSlug(data.slug) && data.slug.size() <= 100
+        && data.order is number && data.order >= 0 && data.order <= 1000
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReporter(data, reporterId) {
+      return data.keys().hasAll(['id', 'name', 'slug', 'designation', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'nameEn', 'slug', 'photoURL', 'designation', 'district', 'bio', 'twitterUrl', 'facebookUrl', 'userId', 'isActive', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == reporterId && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isOptionalString(data, 'nameEn', 120)
+        && isValidSlug(data.slug) && data.slug.size() <= 100
+        && isOptionalString(data, 'photoURL', 500)
+        && data.designation is string && data.designation.size() >= 1 && data.designation.size() <= 120
+        && isOptionalString(data, 'district', 100)
+        && isOptionalString(data, 'bio', 1500)
+        && isOptionalString(data, 'twitterUrl', 300)
+        && isOptionalString(data, 'facebookUrl', 300)
+        && isOptionalString(data, 'userId', 128)
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReporterPrivateContact(data) {
+      return data.keys().hasAll(['updatedAt'])
+        && data.keys().hasOnly(['email', 'phone', 'address', 'pressId', 'updatedAt'])
+        && isOptionalString(data, 'email', 200)
+        && isOptionalString(data, 'phone', 30)
+        && isOptionalString(data, 'address', 300)
+        && isOptionalString(data, 'pressId', 80)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidArticle(data, articleId) {
+      return data.keys().hasAll([
+          'id', 'title', 'slug', 'excerpt', 'content', 'categoryIds', 'primaryCategoryId',
+          'reporterId', 'authorId', 'status', 'isFeatured', 'isBreaking', 'isTrending',
+          'views', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'slug', 'excerpt', 'content', 'categoryIds', 'primaryCategoryId',
+          'subcategoryId', 'district', 'featuredImage', 'featuredImageCaption', 'featuredImageAlt',
+          'gallery', 'videoUrl', 'reporterId', 'reporterName', 'reporterPhoto', 'authorId',
+          'tags', 'seoTitle', 'seoDescription', 'focusKeywords', 'canonicalUrl',
+          'originalBloggerId', 'originalPermalink', 'status',
+          'isFeatured', 'featuredOrder', 'isBreaking', 'isTrending', 'isExclusive',
+          'views', 'readingTimeMinutes', 'createdAt', 'updatedAt', 'publishedAt'
+        ])
+        && data.id == articleId
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 320
+        && isValidSlug(data.slug)
+        && data.excerpt is string && data.excerpt.size() >= 5 && data.excerpt.size() <= 600
+        && data.content is string && data.content.size() >= 10 && data.content.size() <= 120000
+        && data.categoryIds is list && data.categoryIds.size() >= 1 && data.categoryIds.size() <= 5
+        && isValidId(data.categoryIds[0])
+        && isValidId(data.primaryCategoryId)
+        && (!('subcategoryId' in data) || (data.subcategoryId is string && data.subcategoryId.size() <= 128))
+        && (!('district' in data) || (data.district is string && data.district.size() <= 100))
+        && (!('featuredImage' in data) || (data.featuredImage is string && data.featuredImage.size() <= 600))
+        && (!('featuredImageCaption' in data) || (data.featuredImageCaption is string && data.featuredImageCaption.size() <= 300))
+        && (!('featuredImageAlt' in data) || (data.featuredImageAlt is string && data.featuredImageAlt.size() <= 240))
+        && (!('gallery' in data) || (data.gallery is list && data.gallery.size() <= 10 && (data.gallery.size() == 0 || data.gallery[0] is string)))
+        && (!('videoUrl' in data) || (data.videoUrl is string && data.videoUrl.size() <= 500))
+        && isValidId(data.reporterId)
+        && (!('reporterName' in data) || (data.reporterName is string && data.reporterName.size() <= 120))
+        && (!('reporterPhoto' in data) || (data.reporterPhoto is string && data.reporterPhoto.size() <= 500))
+        && isValidId(data.authorId)
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 15 && (data.tags.size() == 0 || data.tags[0] is string)))
+        && (!('seoTitle' in data) || (data.seoTitle is string && data.seoTitle.size() <= 160))
+        && (!('seoDescription' in data) || (data.seoDescription is string && data.seoDescription.size() <= 320))
+        && (!('focusKeywords' in data) || (data.focusKeywords is string && data.focusKeywords.size() <= 240))
+        && (!('canonicalUrl' in data) || (data.canonicalUrl is string && data.canonicalUrl.size() <= 500))
+        && (!('originalBloggerId' in data) || (data.originalBloggerId is string && data.originalBloggerId.size() <= 128))
+        && (!('originalPermalink' in data) || (data.originalPermalink is string && data.originalPermalink.size() <= 240))
+        && data.status in ['draft', 'published', 'scheduled', 'archived']
+        && data.isFeatured is bool
+        && (!('featuredOrder' in data) || (data.featuredOrder is number && data.featuredOrder >= 0 && data.featuredOrder <= 100))
+        && data.isBreaking is bool
+        && data.isTrending is bool
+        && (!('isExclusive' in data) || data.isExclusive is bool)
+        && data.views is number && data.views >= 0
+        && (!('readingTimeMinutes' in data) || (data.readingTimeMinutes is number && data.readingTimeMinutes >= 1 && data.readingTimeMinutes <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('publishedAt' in data) || data.publishedAt == null || data.publishedAt is timestamp);
+    }
+
+    function isValidMediaAsset(data, mediaId) {
+      return data.keys().hasAll(['id', 'title', 'url', 'type', 'uploadedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'url', 'type', 'caption', 'altText', 'category', 'uploadedBy', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == mediaId && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.url is string && data.url.size() >= 1 && data.url.size() <= 600
+        && data.type is string && data.type in ['image', 'video']
+        && isOptionalString(data, 'caption', 300)
+        && isOptionalString(data, 'altText', 240)
+        && isOptionalString(data, 'category', 80)
+        && data.uploadedBy is string && isValidId(data.uploadedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBreakingNews(data, itemId) {
+      return data.keys().hasAll(['id', 'headline', 'order', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'headline', 'articleId', 'articleSlug', 'order', 'isActive', 'expiresAt', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == itemId && isValidId(data.id)
+        && data.headline is string && data.headline.size() >= 3 && data.headline.size() <= 240
+        && isOptionalString(data, 'articleId', 128)
+        && isOptionalString(data, 'articleSlug', 180)
+        && data.order is number && data.order >= 0 && data.order <= 500
+        && data.isActive is bool
+        && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp)
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdvertisement(data, adId) {
+      return data.keys().hasAll(['id', 'advertiserName', 'title', 'position', 'isActive', 'clicks', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'advertiserName', 'title', 'position', 'imageUrl', 'destinationUrl', 'adSenseSlot', 'startDate', 'endDate', 'isActive', 'clicks', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == adId && isValidId(data.id)
+        && data.advertiserName is string && data.advertiserName.size() >= 1 && data.advertiserName.size() <= 140
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
+        && data.position is string && data.position in ['homepage_top', 'homepage_middle', 'sidebar', 'article_top', 'article_middle', 'article_bottom', 'footer']
+        && isOptionalString(data, 'imageUrl', 600)
+        && isOptionalString(data, 'destinationUrl', 600)
+        && isOptionalString(data, 'adSenseSlot', 200)
+        && isOptionalString(data, 'startDate', 40)
+        && isOptionalString(data, 'endDate', 40)
+        && data.isActive is bool
+        && data.clicks is number && data.clicks >= 0
+        && data.createdBy is string && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHomepageSection(data, sectionId) {
+      return data.keys().hasAll(['id', 'key', 'titleHi', 'titleEn', 'layoutType', 'order', 'itemLimit', 'isVisible', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'key', 'titleHi', 'titleEn', 'categoryId', 'layoutType', 'order', 'itemLimit', 'isVisible', 'updatedAt'])
+        && data.id is string && data.id == sectionId && isValidId(data.id)
+        && data.key is string && data.key.size() >= 1 && data.key.size() <= 60 && data.key.matches('^[a-z0-9_\\-]+$')
+        && data.titleHi is string && data.titleHi.size() >= 1 && data.titleHi.size() <= 100
+        && data.titleEn is string && data.titleEn.size() >= 1 && data.titleEn.size() <= 100
+        && isOptionalString(data, 'categoryId', 128)
+        && data.layoutType is string && data.layoutType in ['hero', 'latest', 'trending', 'regional', 'national', 'grid', 'video', 'gallery', 'special']
+        && data.order is number && data.order >= 0 && data.order <= 100
+        && data.itemLimit is number && data.itemLimit >= 1 && data.itemLimit <= 24
+        && data.isVisible is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaticPage(data, pageSlug) {
+      return data.keys().hasAll(['slug', 'titleHi', 'titleEn', 'content', 'isPublished', 'updatedAt'])
+        && data.keys().hasOnly(['slug', 'titleHi', 'titleEn', 'content', 'seoTitle', 'seoDescription', 'isPublished', 'updatedBy', 'updatedAt'])
+        && data.slug is string && data.slug == pageSlug && isValidSlug(data.slug) && data.slug.size() <= 100
+        && data.titleHi is string && data.titleHi.size() >= 1 && data.titleHi.size() <= 160
+        && data.titleEn is string && data.titleEn.size() >= 1 && data.titleEn.size() <= 160
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 60000
+        && isOptionalString(data, 'seoTitle', 160)
+        && isOptionalString(data, 'seoDescription', 320)
+        && data.isPublished is bool
+        && isOptionalString(data, 'updatedBy', 128)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSiteSettings(data) {
+      return data.keys().hasAll(['siteName', 'websiteUrl', 'maintenanceMode', 'updatedAt'])
+        && data.keys().hasOnly([
+          'siteName', 'taglineHi', 'taglineEn', 'websiteUrl', 'facebookUrl', 'twitterUrl',
+          'youtubeUrl', 'instagramUrl', 'whatsappChannelUrl', 'epaperUrl', 'epaperNotice',
+          'contactEmail', 'editorialDeskInfo', 'grievanceOfficerInfo', 'ownershipDetails',
+          'defaultSeoTitle', 'defaultSeoDescription', 'adSensePublisherId', 'maintenanceMode', 'updatedAt'
+        ])
+        && data.siteName is string && data.siteName.size() >= 1 && data.siteName.size() <= 100
+        && isOptionalString(data, 'taglineHi', 200)
+        && isOptionalString(data, 'taglineEn', 200)
+        && data.websiteUrl is string && data.websiteUrl.size() >= 1 && data.websiteUrl.size() <= 240
+        && isOptionalString(data, 'facebookUrl', 240)
+        && isOptionalString(data, 'twitterUrl', 240)
+        && isOptionalString(data, 'youtubeUrl', 240)
+        && isOptionalString(data, 'instagramUrl', 240)
+        && isOptionalString(data, 'whatsappChannelUrl', 240)
+        && isOptionalString(data, 'epaperUrl', 300)
+        && isOptionalString(data, 'epaperNotice', 400)
+        && isOptionalString(data, 'contactEmail', 200)
+        && isOptionalString(data, 'editorialDeskInfo', 400)
+        && isOptionalString(data, 'grievanceOfficerInfo', 400)
+        && isOptionalString(data, 'ownershipDetails', 600)
+        && isOptionalString(data, 'defaultSeoTitle', 160)
+        && isOptionalString(data, 'defaultSeoDescription', 320)
+        && isOptionalString(data, 'adSensePublisherId', 100)
+        && data.maintenanceMode is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data, logId) {
+      // Editorial/CMS logs only: targetEmail is strictly forbidden here so normal Admins
+      // never see private Gmail addresses. RBAC events live in /rbacAuditLogs.
+      return data.keys().hasAll(['id', 'actorId', 'actorName', 'actorRole', 'action', 'targetCollection', 'targetId', 'summary', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'actorId', 'actorName', 'actorRole', 'action', 'targetCollection', 'targetId',
+          'targetUid', 'previousRole', 'newRole', 'summary', 'createdAt'
+        ])
+        && data.id is string && data.id == logId && isValidId(data.id)
+        && data.actorId is string && data.actorId == request.auth.uid && isValidId(data.actorId)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
+        && data.actorRole is string && data.actorRole == currentActorRole()
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && !isRbacReservedAction(data.action)
+        && data.targetCollection is string && data.targetCollection.size() >= 1 && data.targetCollection.size() <= 60
+        && !(data.targetCollection in ['users', 'staffInvitations', 'systemGuards', 'rbacAuditLogs'])
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && isOptionalString(data, 'targetUid', 128)
+        && isOptionalString(data, 'previousRole', 40)
+        && isOptionalString(data, 'newRole', 40)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUrlRedirect(data, redirectId) {
+      return data.keys().hasAll(['id', 'originalPath', 'targetSlug', 'articleId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'originalPath', 'targetSlug', 'articleId', 'originalBloggerId', 'createdAt', 'updatedAt'])
+        && data.id == redirectId
+        && data.originalPath is string && data.originalPath.size() >= 1 && data.originalPath.size() <= 240
+        && isValidSlug(data.targetSlug)
+        && isValidId(data.articleId)
+        && (!('originalBloggerId' in data) || (data.originalBloggerId is string && data.originalBloggerId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // COLLECTION RULES
+    // =========================================================================
+
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // 1. USERS & ISOLATED PII SUBCOLLECTION (PII strictly restricted to Owner & Super Admin)
+    match /users/{userId} {
+      // Normal Admins CANNOT read or list /users (prevents retrieving legacy/private Gmail addresses).
+      allow get: if isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUser(incoming(), userId)
+        && !('email' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          // Self-registration as Reader only (never self-assigned staff/admin)
+          (isOwner(userId)
+            && incoming().role == 'reader'
+            && incoming().isActive == true
+            && (!('status' in incoming()) || incoming().status == 'active')
+            && existsAfter(/databases/$(database)/documents/users/$(userId)/private/info)
+            && getAfter(/databases/$(database)/documents/users/$(userId)/private/info).data.email.lower() == request.auth.token.email.lower())
+          // Single recovery bootstrap anchor (bundelimenzo@gmail.com, verified token only)
+          || (isOwner(userId)
+            && isBootstrappedSuperAdmin()
+            && incoming().role == 'super_admin'
+            && incoming().isActive == true
+            && (!('status' in incoming()) || incoming().status == 'active')
+            && existsAfter(/databases/$(database)/documents/users/$(userId)/private/info)
+            && getAfter(/databases/$(database)/documents/users/$(userId)/private/info).data.email.lower() == foundingAdminEmail()
+            && (!isRbacGuardActive() || guardHasSuperAdminAfter(userId, 'bootstrap') || guardHasSuperAdminAfter(userId, 'promote')))
+          // Atomic claim of a verified pending Super Admin invitation (with inseparable audit log + guard update if super_admin)
+          || (isOwner(userId)
+            && 'invitationId' in incoming()
+            && isClaimableInvitation(incoming().invitationId)
+            && incoming().role == get(/databases/$(database)/documents/staffInvitations/$(incoming().invitationId)).data.role
+            && incoming().isActive == true
+            && incoming().status == 'active'
+            && incoming().invitedBy == get(/databases/$(database)/documents/staffInvitations/$(incoming().invitationId)).data.invitedBy
+            && incoming().roleChangedAt == request.time
+            && existsAfter(/databases/$(database)/documents/users/$(userId)/private/info)
+            && getAfter(/databases/$(database)/documents/users/$(userId)/private/info).data.email.lower() == request.auth.token.email.lower()
+            && (incoming().role != 'super_admin' || !isRbacGuardActive() || guardHasSuperAdminAfter(userId, 'claim')))
+          // Direct Super Admin provisioning (non-super_admin, or super_admin with atomic guard sync)
+          || (isSuperAdmin()
+            && (!isUserDocActiveSuperAdmin(incoming()) || !isRbacGuardActive() || guardHasSuperAdminAfter(userId, 'promote')))
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (!('email' in incoming()) || ('email' in existing() && incoming().email == existing().email))
+        && (
+          // Action 1: Super Admin manages another user's role/status with mandatory guard & audit log
+          (isSuperAdmin()
+            && request.auth.uid != userId
+            && !isFoundingUserDoc(userId)
+            && 'lastAuditLogId' in incoming()
+            && isValidId(incoming().lastAuditLogId)
+            && existsAfter(/databases/$(database)/documents/rbacAuditLogs/$(incoming().lastAuditLogId))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'photoURL', 'role', 'isActive', 'status',
+              'updatedBy', 'lastAuditLogId', 'roleChangedAt', 'updatedAt'
+            ])
+            // Entering active super_admin requires atomic guard increment (when guard exists)
+            && (
+              (!isUserDocActiveSuperAdmin(existing()) && isUserDocActiveSuperAdmin(incoming()))
+                ? (!isRbacGuardActive() || guardHasSuperAdminAfter(userId, 'promote'))
+                : true
+            )
+            // Exiting active super_admin ALWAYS requires durable singleton guard decrement >= 1
+            && (
+              (isUserDocActiveSuperAdmin(existing()) && !isUserDocActiveSuperAdmin(incoming()))
+                ? guardRemovedSuperAdminAfter(userId)
+                : true
+            ))
+          // Action 2: Owner atomically claims a verified pending invitation issued for their exact Gmail
+          || (isOwner(userId)
+            && !isBootstrappedSuperAdmin()
+            && existing().role != 'super_admin'
+            && 'invitationId' in incoming()
+            && isClaimableInvitation(incoming().invitationId)
+            && incoming().role == get(/databases/$(database)/documents/staffInvitations/$(incoming().invitationId)).data.role
+            && incoming().isActive == true
+            && incoming().status == 'active'
+            && incoming().invitedBy == get(/databases/$(database)/documents/staffInvitations/$(incoming().invitationId)).data.invitedBy
+            && incoming().roleChangedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'photoURL', 'role', 'isActive', 'status',
+              'invitedBy', 'invitedAt', 'invitationId', 'roleChangedAt',
+              'lastLoginAt', 'updatedAt'
+            ])
+            && (incoming().role != 'super_admin' || !isRbacGuardActive() || guardHasSuperAdminAfter(userId, 'claim')))
+          // Action 3: Owner updates non-privileged profile metadata & lastLoginAt (role, status & email locked)
+          || (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().isActive == existing().isActive
+            && (!('status' in existing()) || incoming().status == existing().status)
+            && (!('status' in incoming()) || ('status' in existing() && incoming().status == existing().status))
+            && (!('lastLoginAt' in incoming()) || incoming().lastLoginAt == request.time || ('lastLoginAt' in existing() && incoming().lastLoginAt == existing().lastLoginAt))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'lastLoginAt', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(userId)
+        && isSuperAdmin()
+        && request.auth.uid != userId
+        && !isFoundingUserDoc(userId)
+        && (!isUserDocActiveSuperAdmin(existing()) || guardRemovedSuperAdminAfter(userId));
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isSuperAdmin());
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(userId) && docId == 'info'
+          && (
+            (isOwner(userId) && incoming().email.lower() == request.auth.token.email.lower())
+            || (isSuperAdmin() && request.auth.uid != userId && !isFoundingUserDoc(userId))
+          )
+          && isValidUserPrivateInfo(incoming())
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId) && docId == 'info'
+          && (
+            (isOwner(userId) && (incoming().email == existing().email || incoming().email.lower() == request.auth.token.email.lower()))
+            || (isSuperAdmin() && request.auth.uid != userId && !isFoundingUserDoc(userId))
+          )
+          && isValidUserPrivateInfo(incoming())
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'address', 'updatedAt']);
+        allow delete: if isValidId(userId)
+          && isSuperAdmin()
+          && request.auth.uid != userId
+          && !isFoundingUserDoc(userId);
+      }
+    }
+
+    // 1A. DURABLE SINGLETON RBAC CONCURRENCY GUARD (/systemGuards/rbac)
+    match /systemGuards/{guardId} {
+      allow get: if isValidId(guardId) && guardId == 'rbac' && (
+        isSuperAdmin()
+        || (isVerifiedUser()
+          && request.auth.token.email is string
+          && exists(/databases/$(database)/documents/staffInvitations/$(emailToInviteId(request.auth.token.email)))
+          && get(/databases/$(database)/documents/staffInvitations/$(emailToInviteId(request.auth.token.email))).data.status == 'pending'
+          && get(/databases/$(database)/documents/staffInvitations/$(emailToInviteId(request.auth.token.email))).data.role == 'super_admin')
+      );
+      allow list: if false;
+
+      // One-time initialization by founding recovery account (or backend Admin SDK)
+      allow create: if isVerifiedUser()
+        && isValidId(guardId)
+        && guardId == 'rbac'
+        && isBootstrappedSuperAdmin()
+        && isValidRbacGuard(incoming(), guardId)
+        && incoming().lastOperation == 'bootstrap'
+        && (request.auth.uid in incoming().activeSuperAdminUids)
+        && incoming().lastChangedUid == request.auth.uid
+        && 'lastAuditLogId' in incoming()
+        && isValidId(incoming().lastAuditLogId)
+        && existsAfter(/databases/$(database)/documents/rbacAuditLogs/$(incoming().lastAuditLogId))
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(guardId)
+        && guardId == 'rbac'
+        && isValidRbacGuard(incoming(), guardId)
+        && incoming().id == existing().id
+        && incoming().foundingEmail == existing().foundingEmail
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'activeSuperAdminCount', 'activeSuperAdminUids',
+          'lastOperation', 'lastChangedUid', 'lastAuditLogId', 'updatedBy', 'updatedAt'
+        ])
+        && (
+          // Promote: active Super Admin adds exactly 1 verified active super_admin UID
+          (isSuperAdmin()
+            && incoming().lastOperation == 'promote'
+            && !(incoming().lastChangedUid in existing().activeSuperAdminUids)
+            && incoming().activeSuperAdminUids.toSet() == existing().activeSuperAdminUids.toSet().union([incoming().lastChangedUid].toSet())
+            && incoming().activeSuperAdminCount == existing().activeSuperAdminCount + 1
+            && existsAfter(/databases/$(database)/documents/users/$(incoming().lastChangedUid))
+            && isUserDocActiveSuperAdmin(getAfter(/databases/$(database)/documents/users/$(incoming().lastChangedUid)).data))
+          // Claim: invited verified Gmail user accepting a pending super_admin invite adds themselves
+          || (incoming().lastOperation == 'claim'
+            && incoming().lastChangedUid == request.auth.uid
+            && !(request.auth.uid in existing().activeSuperAdminUids)
+            && incoming().activeSuperAdminUids.toSet() == existing().activeSuperAdminUids.toSet().union([request.auth.uid].toSet())
+            && incoming().activeSuperAdminCount == existing().activeSuperAdminCount + 1
+            && request.auth.token.email is string
+            && isClaimableInvitation(emailToInviteId(request.auth.token.email))
+            && get(/databases/$(database)/documents/staffInvitations/$(emailToInviteId(request.auth.token.email))).data.role == 'super_admin'
+            && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+            && isUserDocActiveSuperAdmin(getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data))
+          // Demote / Deactivate / Delete: active Super Admin removes exactly 1 non-founding UID, keeping >= 1 active
+          || (isSuperAdmin()
+            && incoming().lastOperation == 'demote'
+            && incoming().lastChangedUid != request.auth.uid
+            && !isFoundingUserDoc(incoming().lastChangedUid)
+            && (incoming().lastChangedUid in existing().activeSuperAdminUids)
+            && existing().activeSuperAdminUids.size() >= 2
+            && incoming().activeSuperAdminUids.toSet() == existing().activeSuperAdminUids.toSet().difference([incoming().lastChangedUid].toSet())
+            && incoming().activeSuperAdminCount == existing().activeSuperAdminCount - 1
+            && incoming().activeSuperAdminCount >= 1
+            && (!existsAfter(/databases/$(database)/documents/users/$(incoming().lastChangedUid))
+              || !isUserDocActiveSuperAdmin(getAfter(/databases/$(database)/documents/users/$(incoming().lastChangedUid)).data)))
+        );
+
+      allow delete: if false;
+    }
+
+    // 1B. STAFF INVITATIONS (Keyed by SHA-256 of normalized lowercase Gmail; zero enumeration)
+    match /staffInvitations/{inviteId} {
+      allow get: if isValidId(inviteId) && (
+        isSuperAdmin()
+        || (isVerifiedUser()
+          && request.auth.token.email is string
+          && inviteId == emailToInviteId(request.auth.token.email))
+      );
+      allow list: if isSuperAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(inviteId)
+        && isSuperAdmin()
+        && isValidStaffInvitation(incoming(), inviteId)
+        && incoming().status == 'pending'
+        && incoming().invitedBy == request.auth.uid
+        && incoming().email != request.auth.token.email.lower()
+        && incoming().email != foundingAdminEmail()
+        && 'lastAuditLogId' in incoming()
+        && isValidId(incoming().lastAuditLogId)
+        && existsAfter(/databases/$(database)/documents/rbacAuditLogs/$(incoming().lastAuditLogId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(inviteId)
+        && isValidStaffInvitation(incoming(), inviteId)
+        && incoming().id == existing().id
+        && incoming().email == existing().email
+        && incoming().email != foundingAdminEmail()
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Super Admin updates role, note, expiry, revokes, or resets invitation (with mandatory audit log)
+          (isSuperAdmin()
+            && incoming().email != request.auth.token.email.lower()
+            && 'lastAuditLogId' in incoming()
+            && isValidId(incoming().lastAuditLogId)
+            && existsAfter(/databases/$(database)/documents/rbacAuditLogs/$(incoming().lastAuditLogId))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'role', 'status', 'note', 'invitedBy', 'invitedByName',
+              'acceptedByUid', 'acceptedAt', 'acceptedLogId', 'lastAuditLogId',
+              'revokedBy', 'revokedAt', 'expiresAt', 'updatedAt'
+            ]))
+          // Action 2: Invited user atomically accepts their own pending invitation + inseparable ACCEPT_INVITATION audit log
+          || (existing().status == 'pending'
+            && request.auth.token.email is string
+            && inviteId == emailToInviteId(request.auth.token.email)
+            && existing().email == request.auth.token.email.lower()
+            && (!('expiresAt' in existing()) || existing().expiresAt == null || existing().expiresAt > request.time)
+            && incoming().status == 'accepted'
+            && incoming().role == existing().role
+            && incoming().invitedBy == existing().invitedBy
+            && incoming().acceptedByUid == request.auth.uid
+            && incoming().acceptedAt == request.time
+            && 'acceptedLogId' in incoming()
+            && isValidAcceptAuditLogAfter(incoming().acceptedLogId, inviteId, existing().role)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'acceptedByUid', 'acceptedAt', 'acceptedLogId', 'updatedAt'
+            ])
+            && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == existing().role
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active'
+            && (existing().role != 'super_admin' || !isRbacGuardActive() || guardHasSuperAdminAfter(request.auth.uid, 'claim')))
+        );
+
+      allow delete: if isValidId(inviteId)
+        && isSuperAdmin()
+        && existing().email != foundingAdminEmail();
+    }
+
+    // 1C. IMMUTABLE SUPER ADMIN-ONLY RBAC AUDIT LOGS
+    match /rbacAuditLogs/{logId} {
+      allow get: if isValidId(logId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidRbacAuditLog(incoming(), logId)
+        && incoming().createdAt == request.time
+        && (
+          // Path 1: Authorized Super Admin writing rules-verified role/status/invite/guard audit entry
+          (isSuperAdmin() && isValidSuperAdminRbacLogContent(incoming(), logId))
+          // Path 2: Newly invited Gmail user atomically claiming their own verified pending invitation
+          || (incoming().action == 'ACCEPT_INVITATION'
+            && incoming().targetCollection == 'staffInvitations'
+            && incoming().targetUid == request.auth.uid
+            && incoming().targetEmail == request.auth.token.email.lower()
+            && isClaimableInvitationCore(incoming().targetId)
+            && getAfter(/databases/$(database)/documents/staffInvitations/$(incoming().targetId)).data.acceptedLogId == logId
+            && incoming().newRole == get(/databases/$(database)/documents/staffInvitations/$(incoming().targetId)).data.role
+            && incoming().actorRole == incoming().newRole
+            && incoming().previousRole == (
+              exists(/databases/$(database)/documents/users/$(request.auth.uid))
+                ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
+                : 'none'
+            )
+            && incoming().summary == incoming().targetEmail + ' accepted ' + incoming().newRole + ' invitation (from ' + incoming().previousRole + ').')
+        );
+
+      allow update, delete: if false;
+    }
+
+    // 2. CATEGORIES
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && (existing().isActive == true || isStaff());
+      allow list: if existing().isActive == true || isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidCategory(incoming(), categoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(categoryId)
+        && isValidCategory(incoming(), categoryId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['nameHi', 'nameEn', 'slug', 'description', 'imageUrl', 'order', 'showInNav', 'isActive', 'updatedAt']);
+
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    // 3. SUBCATEGORIES (Master Gate verifies parent category exists)
+    match /subcategories/{subcategoryId} {
+      allow get: if isValidId(subcategoryId) && (existing().isActive == true || isStaff());
+      allow list: if existing().isActive == true || isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidId(subcategoryId)
+        && isValidSubcategory(incoming(), subcategoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && exists(/databases/$(database)/documents/categories/$(incoming().categoryId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(subcategoryId)
+        && isValidSubcategory(incoming(), subcategoryId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && exists(/databases/$(database)/documents/categories/$(incoming().categoryId))
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'nameHi', 'nameEn', 'slug', 'order', 'isActive', 'updatedAt']);
+
+      allow delete: if isValidId(subcategoryId) && isAdmin();
+    }
+
+    // 4. REPORTERS & RESTRICTED CONTACT PII
+    match /reporters/{reporterId} {
+      allow get: if isValidId(reporterId) && (existing().isActive == true || isStaff());
+      allow list: if existing().isActive == true || isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidId(reporterId)
+        && isValidReporter(incoming(), reporterId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(reporterId)
+        && isValidReporter(incoming(), reporterId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameEn', 'slug', 'photoURL', 'designation', 'district', 'bio', 'twitterUrl', 'facebookUrl', 'userId', 'isActive', 'updatedAt']))
+          || (isReporter()
+            && existing().userId == request.auth.uid
+            && incoming().userId == existing().userId
+            && incoming().isActive == existing().isActive
+            && incoming().diff(existing()).affectedKeys().hasOnly(['photoURL', 'bio', 'twitterUrl', 'facebookUrl', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(reporterId) && isAdmin();
+
+      match /private/{docId} {
+        // Requires email verification AND active reporter role (or Admin) to read private contact PII
+        allow get: if isValidId(reporterId) && isValidId(docId)
+          && (isAdmin() || (isVerifiedUser() && isReporter() && get(/databases/$(database)/documents/reporters/$(reporterId)).data.userId == request.auth.uid));
+        allow list: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(reporterId) && docId == 'contact'
+          && isValidReporterPrivateContact(incoming())
+          && incoming().updatedAt == request.time
+          && isAdmin()
+          && exists(/databases/$(database)/documents/reporters/$(reporterId));
+        allow update: if isVerifiedUser()
+          && isValidId(reporterId) && docId == 'contact'
+          && isValidReporterPrivateContact(incoming())
+          && incoming().updatedAt == request.time
+          && (isAdmin() || (isReporter() && get(/databases/$(database)/documents/reporters/$(reporterId)).data.userId == request.auth.uid))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'address', 'pressId', 'updatedAt']);
+        allow delete: if isValidId(reporterId) && isAdmin();
+      }
+    }
+
+    // 5. ARTICLES (Strict Publishing Workflow + Terminal Archive Lock + Public Published-Only Read)
+    match /articles/{articleId} {
+      allow get: if isValidId(articleId) && (existing().status == 'published' || isStaff());
+      allow list: if existing().status == 'published' || isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidId(articleId)
+        && isValidArticle(incoming(), articleId)
+        && incoming().authorId == request.auth.uid
+        && incoming().views == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/categories/$(incoming().primaryCategoryId))
+        && exists(/databases/$(database)/documents/reporters/$(incoming().reporterId))
+        && (
+          isEditor()
+          || (isReporter() && incoming().status == 'draft' && incoming().isFeatured == false && incoming().isBreaking == false && incoming().isTrending == false)
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(articleId)
+        && isValidArticle(incoming(), articleId)
+        && incoming().id == existing().id
+        && incoming().authorId == existing().authorId
+        && incoming().createdAt == existing().createdAt
+        && (
+          // Action 1: Editor / Admin full editorial control (archived articles locked to Admin override)
+          (isEditor()
+            && (existing().status != 'archived' || isAdmin())
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'slug', 'excerpt', 'content', 'categoryIds', 'primaryCategoryId',
+              'subcategoryId', 'district', 'featuredImage', 'featuredImageCaption', 'featuredImageAlt',
+              'gallery', 'videoUrl', 'reporterId', 'reporterName', 'reporterPhoto',
+              'tags', 'seoTitle', 'seoDescription', 'focusKeywords', 'canonicalUrl',
+              'status', 'isFeatured', 'featuredOrder', 'isBreaking', 'isTrending', 'isExclusive',
+              'readingTimeMinutes', 'updatedAt', 'publishedAt'
+            ]))
+          // Action 2: Content Manager curates homepage placement flags only
+          || (isContentManager()
+            && existing().status != 'archived'
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['isFeatured', 'featuredOrder', 'isBreaking', 'isTrending', 'updatedAt']))
+          // Action 3: Reporter edits own draft only (cannot publish or change status)
+          || (isReporter()
+            && existing().authorId == request.auth.uid
+            && existing().status == 'draft'
+            && incoming().status == 'draft'
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'slug', 'excerpt', 'content', 'categoryIds', 'primaryCategoryId',
+              'subcategoryId', 'district', 'featuredImage', 'featuredImageCaption', 'featuredImageAlt',
+              'gallery', 'videoUrl', 'tags', 'seoTitle', 'seoDescription', 'focusKeywords',
+              'readingTimeMinutes', 'updatedAt'
+            ]))
+          // Action 4: Authenticated reader increments published article views by exactly 1
+          || (existing().status == 'published'
+            && incoming().views == existing().views + 1
+            && incoming().updatedAt == existing().updatedAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['views']))
+        );
+
+      allow delete: if isValidId(articleId) && (isAdmin() || (isEditor() && existing().status != 'archived') || (isReporter() && existing().authorId == request.auth.uid && existing().status == 'draft'));
+    }
+
+    // 6. MEDIA LIBRARY
+    match /media/{mediaId} {
+      allow get: if isValidId(mediaId) && isStaff();
+      allow list: if isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidId(mediaId)
+        && isValidMediaAsset(incoming(), mediaId)
+        && incoming().uploadedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isStaff();
+
+      allow update: if isVerifiedUser()
+        && isValidId(mediaId)
+        && isValidMediaAsset(incoming(), mediaId)
+        && incoming().id == existing().id
+        && incoming().uploadedBy == existing().uploadedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isEditor() || existing().uploadedBy == request.auth.uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'caption', 'altText', 'category', 'updatedAt']);
+
+      allow delete: if isValidId(mediaId) && isEditor();
+    }
+
+    // 7. BREAKING NEWS TICKER
+    match /breakingNews/{itemId} {
+      allow get: if isValidId(itemId) && (existing().isActive == true || isStaff());
+      allow list: if existing().isActive == true || isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidId(itemId)
+        && isValidBreakingNews(incoming(), itemId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isEditor() || isContentManager());
+
+      allow update: if isVerifiedUser()
+        && isValidId(itemId)
+        && isValidBreakingNews(incoming(), itemId)
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isEditor() || isContentManager())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['headline', 'articleId', 'articleSlug', 'order', 'isActive', 'expiresAt', 'updatedAt']);
+
+      allow delete: if isValidId(itemId) && (isEditor() || isContentManager());
+    }
+
+    // 8. ADVERTISEMENTS
+    match /advertisements/{adId} {
+      allow get: if isValidId(adId) && (existing().isActive == true || isStaff());
+      allow list: if existing().isActive == true || isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidId(adId)
+        && isValidAdvertisement(incoming(), adId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().clicks == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(adId)
+        && isValidAdvertisement(incoming(), adId)
+        && incoming().id == existing().id
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && (
+          (isAdmin()
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['advertiserName', 'title', 'position', 'imageUrl', 'destinationUrl', 'adSenseSlot', 'startDate', 'endDate', 'isActive', 'updatedAt']))
+          || (existing().isActive == true
+            && incoming().clicks == existing().clicks + 1
+            && incoming().updatedAt == existing().updatedAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['clicks']))
+        );
+
+      allow delete: if isValidId(adId) && isAdmin();
+    }
+
+    // 9. HOMEPAGE SECTIONS
+    match /homepageSections/{sectionId} {
+      allow get: if isValidId(sectionId) && (existing().isVisible == true || isStaff());
+      allow list: if existing().isVisible == true || isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidId(sectionId)
+        && isValidHomepageSection(incoming(), sectionId)
+        && incoming().updatedAt == request.time
+        && (isAdmin() || isContentManager());
+
+      allow update: if isVerifiedUser()
+        && isValidId(sectionId)
+        && isValidHomepageSection(incoming(), sectionId)
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && (isAdmin() || isContentManager())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['key', 'titleHi', 'titleEn', 'categoryId', 'layoutType', 'order', 'itemLimit', 'isVisible', 'updatedAt']);
+
+      allow delete: if isValidId(sectionId) && isAdmin();
+    }
+
+    // 10. INSTITUTIONAL & POLICY STATIC PAGES
+    match /pages/{pageSlug} {
+      allow get: if isValidSlug(pageSlug) && (existing().isPublished == true || isStaff());
+      allow list: if existing().isPublished == true || isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidSlug(pageSlug)
+        && isValidStaticPage(incoming(), pageSlug)
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidSlug(pageSlug)
+        && isValidStaticPage(incoming(), pageSlug)
+        && incoming().slug == existing().slug
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['titleHi', 'titleEn', 'content', 'seoTitle', 'seoDescription', 'isPublished', 'updatedBy', 'updatedAt']);
+
+      allow delete: if isValidSlug(pageSlug) && isSuperAdmin();
+    }
+
+    // 11. SITE SETTINGS
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (settingId == 'public' || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(settingId)
+        && isValidSiteSettings(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(settingId)
+        && isValidSiteSettings(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'siteName', 'taglineHi', 'taglineEn', 'websiteUrl', 'facebookUrl', 'twitterUrl',
+          'youtubeUrl', 'instagramUrl', 'whatsappChannelUrl', 'epaperUrl', 'epaperNotice',
+          'contactEmail', 'editorialDeskInfo', 'grievanceOfficerInfo', 'ownershipDetails',
+          'defaultSeoTitle', 'defaultSeoDescription', 'adSensePublisherId', 'maintenanceMode', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 12. IMMUTABLE EDITORIAL ACTIVITY LOGS (No private emails, no RBAC-reserved actions)
+    match /activityLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidActivityLog(incoming(), logId)
+        && incoming().createdAt == request.time
+        && isStaff();
+
+      allow update, delete: if false;
+    }
+
+    // 13. LEGACY URL REDIRECT MAPPING (Public single-doc resolution, Admin-managed)
+    match /urlRedirects/{redirectId} {
+      allow get: if isValidId(redirectId);
+      allow list: if isStaff();
+
+      allow create: if isVerifiedUser()
+        && isValidId(redirectId)
+        && isValidUrlRedirect(incoming(), redirectId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && existsAfter(/databases/$(database)/documents/articles/$(incoming().articleId));
+
+      allow update: if isVerifiedUser()
+        && isValidId(redirectId)
+        && isValidUrlRedirect(incoming(), redirectId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin()
+        && exists(/databases/$(database)/documents/articles/$(incoming().articleId))
+        && incoming().diff(existing()).affectedKeys().hasOnly(['originalPath', 'targetSlug', 'articleId', 'originalBloggerId', 'updatedAt']);
+
+      allow delete: if isValidId(redirectId) && isAdmin();
+    }
+  }
+}
